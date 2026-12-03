@@ -1,0 +1,226 @@
+name: Release — İÜ SBE Typst Tez Şablonu
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Sürüm artırma türü (önceki release varsa onu takip eder)"
+        required: true
+        default: "patch"
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+      custom_version:
+        description: "İsteğe bağlı manuel sürüm (örn. v1.2.0 — boş bırakılırsa otomatik hesaplanır)"
+        required: false
+        default: ""
+        type: string
+      prerelease:
+        description: "Ön sürüm (pre-release) olarak işaretle"
+        required: false
+        default: false
+        type: boolean
+  push:
+    branches:
+      - main
+    paths:
+      - "bolum/typ/**"
+      - "main.pdf"
+      - "tez_hazırlama_yönergesi.pdf"
+      - "README.md"
+      - "LICENSE"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  create-release:
+    name: Paketle ve GitHub Release Oluştur
+    runs-on: ubuntu-latest
+    if: "!contains(github.event.head_commit.message, '[skip release]')"
+
+    steps:
+      - name: Depoyu indir (tüm etiket geçmişiyle)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Sürüm numarasını hesapla
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_BUMP: ${{ inputs.bump }}
+          INPUT_CUSTOM_VERSION: ${{ inputs.custom_version }}
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+        run: |
+          set -euo pipefail
+
+          # 1. Mevcut GitHub Release'lerinden ve Git etiketlerinden en yüksek semantik sürümü bul
+          RELEASE_TAGS=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" --jq '.[].tag_name' 2>/dev/null || true)
+          GIT_TAGS=$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' || true)
+
+          LATEST_TAG=$(
+            printf '%s\n%s\n' "$RELEASE_TAGS" "$GIT_TAGS" \
+              | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+              | sort -V \
+              | tail -n 1 \
+              || true
+          )
+
+          echo "Bulunan son sürüm: ${LATEST_TAG:-yok}"
+
+          # 2. Manuel sürüm girildiyse doğrula ve kullan
+          if [ -n "${INPUT_CUSTOM_VERSION}" ]; then
+            NEXT_TAG="${INPUT_CUSTOM_VERSION}"
+            if [[ ! "$NEXT_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Geçersiz sürüm biçimi: '${NEXT_TAG}'. Beklenen biçim: v1.2.3"
+              exit 1
+            fi
+          elif [ -z "$LATEST_TAG" ]; then
+            # Önceki sürüm yoksa v1.0.0 ile başla
+            NEXT_TAG="v1.0.0"
+          else
+            # Önceki sürümü ayrıştır: vMAJOR.MINOR.PATCH
+            CLEAN_VER="${LATEST_TAG#v}"
+            IFS='.' read -r MAJOR MINOR PATCH <<< "$CLEAN_VER"
+
+            # Artırma türünü belirle
+            BUMP="${INPUT_BUMP:-patch}"
+            if [ "$EVENT_NAME" = "push" ]; then
+              if echo "$COMMIT_MSG" | grep -qE 'BREAKING CHANGE|^[a-z]+(\(.+\))?!:'; then
+                BUMP="major"
+              elif echo "$COMMIT_MSG" | grep -qE '^feat(\(.+\))?:'; then
+                BUMP="minor"
+              else
+                BUMP="patch"
+              fi
+            fi
+
+            case "$BUMP" in
+              major)
+                MAJOR=$((MAJOR + 1))
+                MINOR=0
+                PATCH=0
+                ;;
+              minor)
+                MINOR=$((MINOR + 1))
+                PATCH=0
+                ;;
+              patch)
+                PATCH=$((PATCH + 1))
+                ;;
+              *)
+                echo "::error::Desteklenmeyen bump türü: $BUMP"
+                exit 1
+                ;;
+            esac
+
+            NEXT_TAG="v${MAJOR}.${MINOR}.${PATCH}"
+          fi
+
+          # Etiket çakışmasını engelle
+          if git rev-parse "$NEXT_TAG" >/dev/null 2>&1; then
+            echo "::error::${NEXT_TAG} etiketi zaten mevcut."
+            exit 1
+          fi
+
+          echo "Hesaplanan yeni sürüm: ${NEXT_TAG}"
+          echo "prev_tag=${LATEST_TAG}" >> "$GITHUB_OUTPUT"
+          echo "next_tag=${NEXT_TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Yalnızca Typst tez şablonu dosyalarını paketle (editör dosyaları hariç)
+        env:
+          NEXT_TAG: ${{ steps.version.outputs.next_tag }}
+        run: |
+          set -euo pipefail
+
+          PKG_NAME="iu-sbe-typst-${NEXT_TAG}"
+          STAGE_DIR="release_stage/${PKG_NAME}"
+          OUT_DIR="release_dist"
+
+          rm -rf release_stage "${OUT_DIR}"
+          mkdir -p "${STAGE_DIR}/bolum/typ" "${OUT_DIR}"
+
+          # Beyaz liste: Yalnızca özgün Typst tez şablonu dosyaları kopyalanır.
+          # Web editör dosyaları (src/, server.ts, package.json, vite.config.ts vb.) dahil edilmez.
+          cp bolum/typ/*.typ "${STAGE_DIR}/bolum/typ/"
+          if compgen -G "bolum/typ/*.bib" > /dev/null; then
+            cp bolum/typ/*.bib "${STAGE_DIR}/bolum/typ/"
+          fi
+
+          for FILE in README.md LICENSE main.pdf tez_hazırlama_yönergesi.pdf; do
+            if [ -f "$FILE" ]; then
+              cp "$FILE" "${STAGE_DIR}/"
+            fi
+          done
+
+          # Paket içine sürüm bilgisi ekle
+          printf '%s\n' "${NEXT_TAG}" > "${STAGE_DIR}/VERSION"
+
+          # Yalnızca ZIP arşivini oluştur
+          (cd release_stage && zip -r "../${OUT_DIR}/${PKG_NAME}.zip" "${PKG_NAME}")
+
+          echo "Paket içeriği:"
+          ls -la "${STAGE_DIR}" "${STAGE_DIR}/bolum/typ"
+          echo "Üretilen release dosyası:"
+          ls -la "${OUT_DIR}"
+
+      - name: Git etiketi ve GitHub Release oluştur
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEXT_TAG: ${{ steps.version.outputs.next_tag }}
+          PREV_TAG: ${{ steps.version.outputs.prev_tag }}
+          IS_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git tag -a "${NEXT_TAG}" -m "Release ${NEXT_TAG}"
+          git push origin "${NEXT_TAG}"
+
+          NOTES_FILE="release_notes.md"
+          {
+            echo "## İÜ SBE Typst Tez Şablonu ${NEXT_TAG}"
+            echo ""
+            if [ -n "${PREV_TAG}" ]; then
+              echo "Önceki sürüm: \`${PREV_TAG}\` → Yeni sürüm: \`${NEXT_TAG}\`"
+              echo ""
+            fi
+            echo "### Paket İçeriği"
+            echo "- \`bolum/typ/*.typ\` ve \`bolum/typ/kaynakca.bib\` şablon dosyaları"
+            echo "- \`main.pdf\` (örnek derlenmiş çıktı)"
+            echo "- \`tez_hazırlama_yönergesi.pdf\` (başvuru yönergesi)"
+            echo "- \`README.md\`, \`LICENSE\` ve \`VERSION\`"
+            echo ""
+            echo "### Hızlı Derleme"
+            echo '```sh'
+            echo "typst compile bolum/typ/main.typ main.pdf"
+            echo '```'
+          } > "${NOTES_FILE}"
+
+          RELEASE_ARGS=(
+            release create "${NEXT_TAG}"
+            "release_dist/iu-sbe-typst-${NEXT_TAG}.zip"
+            --title "İÜ SBE Typst Tez Şablonu ${NEXT_TAG}"
+            --notes-file "${NOTES_FILE}"
+            --generate-notes
+          )
+
+          if [ -n "${PREV_TAG}" ]; then
+            RELEASE_ARGS+=(--notes-start-tag "${PREV_TAG}")
+          fi
+
+          if [ "${IS_PRERELEASE}" = "true" ]; then
+            RELEASE_ARGS+=(--prerelease)
+          fi
+
+          gh "${RELEASE_ARGS[@]}"
